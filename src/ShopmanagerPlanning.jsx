@@ -37,10 +37,13 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
 
   const [month, setMonth] = useState(addMonths(thisMonth, 1))
   const [openSet, setOpenSet] = useState(new Set())
-  const [byDate, setByDate] = useState({})
-  const [byDateExtra, setByDateExtra] = useState({})
-  const [shiftIdByDate, setShiftIdByDate] = useState({})
-  const [extraShiftIdByDate, setExtraShiftIdByDate] = useState({})
+  // Nieuwe datastructuur: meerdere personen per dag mogelijk
+  // assignmentsByDate[dateStr] = [{id, shift_id, shift_kind:'standard'|'extra', kind, name, status, ...}]
+  const [assignmentsByDate, setAssignmentsByDate] = useState({})
+  // shiftsByDate[dateStr] = [{id, kind:'standard'|'extra', start_time, end_time}]
+  const [shiftsByDate, setShiftsByDate] = useState({})
+  // Standaard shift-tijd voor auto-create van extra shifts
+  const [standardTimesByDate, setStandardTimesByDate] = useState({})
   const [pub, setPub] = useState(null)
   const [bonusInfo, setBonusInfo] = useState(null)
   const [subStatus, setSubStatus] = useState([])
@@ -68,30 +71,44 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
     try {
       const { data: sh } = await supabase
         .from('shifts')
-        .select('id, shift_date, kind')
+        .select('id, shift_date, kind, start_time, end_time')
         .eq('shop_id', shopId)
         .gte('shift_date', monthStart)
         .lte('shift_date', monthEnd)
       const shiftRows = sh || []
-      const stdRows = shiftRows.filter((s) => s.kind === 'standard')
-      const extraRows = shiftRows.filter((s) => s.kind === 'extra')
-      const dateByShift = {}
-      const idByDate = {}
-      const extraIdByDate = {}
-      stdRows.forEach((s) => {
-        dateByShift[s.id] = s.shift_date
-        idByDate[s.shift_date] = s.id
-      })
-      extraRows.forEach((s) => {
-        dateByShift[s.id] = s.shift_date
-        extraIdByDate[s.shift_date] = s.id
-      })
-      setShiftIdByDate(idByDate)
-      setExtraShiftIdByDate(extraIdByDate)
-      setOpenSet(new Set(stdRows.map((s) => s.shift_date)))
 
-      const map = {}
-      const extraMap = {}
+      // Groepeer shifts per datum (array)
+      const shiftsPerDate = {}
+      const dateByShift = {}
+      const stdTimesByDate = {}
+      const openDays = new Set()
+      shiftRows.forEach((s) => {
+        dateByShift[s.id] = s.shift_date
+        if (!shiftsPerDate[s.shift_date]) shiftsPerDate[s.shift_date] = []
+        shiftsPerDate[s.shift_date].push({
+          id: s.id,
+          kind: s.kind,
+          start_time: s.start_time,
+          end_time: s.end_time,
+        })
+        if (s.kind === 'standard') {
+          openDays.add(s.shift_date)
+          stdTimesByDate[s.shift_date] = { start_time: s.start_time, end_time: s.end_time }
+        }
+      })
+      // Sorteer: standard eerst, dan extras op start_time
+      Object.values(shiftsPerDate).forEach((arr) => {
+        arr.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'standard' ? -1 : 1
+          return String(a.start_time || '').localeCompare(String(b.start_time || ''))
+        })
+      })
+      setShiftsByDate(shiftsPerDate)
+      setStandardTimesByDate(stdTimesByDate)
+      setOpenSet(openDays)
+
+      // Haal alle assignments op en groepeer per datum (array)
+      const assignmentsPerDate = {}
       const shiftIds = shiftRows.map((s) => s.id)
       if (shiftIds.length) {
         const { data: asgs, error: asgErr } = await supabase
@@ -105,23 +122,36 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
           const { data: emps } = await supabase.from('employees').select('id, first_name').in('id', empIds)
           ;(emps || []).forEach((e) => (nameById[e.id] = e.first_name))
         }
+        // Shift lookup voor shift-kind
+        const shiftKindById = {}
+        shiftRows.forEach((s) => { shiftKindById[s.id] = s.kind })
+
         ;(asgs || []).forEach((a) => {
           const d = dateByShift[a.shift_id]
           if (!d) return
-          const targetMap = extraIdByDate[d] === a.shift_id ? extraMap : map
-          targetMap[d] = {
+          if (!assignmentsPerDate[d]) assignmentsPerDate[d] = []
+          assignmentsPerDate[d].push({
             id: a.id,
             shift_id: a.shift_id,
+            shift_kind: shiftKindById[a.shift_id] || 'standard',
             kind: a.kind,
             status: a.status,
             origin_shop_id: a.origin_shop_id,
             makeup_for_month: a.makeup_for_month,
             name: nameById[a.employee_id] || '—',
-          }
+          })
+        })
+        // Sorteer binnen dag: standard shifts eerst (mandatory boven extra/flexi)
+        Object.values(assignmentsPerDate).forEach((arr) => {
+          arr.sort((a, b) => {
+            if (a.shift_kind !== b.shift_kind) return a.shift_kind === 'standard' ? -1 : 1
+            // mandatory > extra > flexi/jobstudent
+            const order = { mandatory: 0, extra: 1, flexi: 2, jobstudent: 2 }
+            return (order[a.kind] ?? 9) - (order[b.kind] ?? 9)
+          })
         })
       }
-      setByDate(map)
-      setByDateExtra(extraMap)
+      setAssignmentsByDate(assignmentsPerDate)
 
       const { data: p } = await supabase
         .from('schedule_publications')
@@ -317,34 +347,41 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
     }
   }
 
-  async function onExtraCellClick(dateStr) {
+  // Klik op een bestaande naam in de cel → remove-dialog
+  async function onAssignmentClick(assignment, dateStr) {
     if (dateStr < ymd(today)) {
       setMsg({ kind: 'err', text: 'Dagen in het verleden kun je niet meer wijzigen.' })
       return
     }
-    const ax = byDateExtra[dateStr]
-    if (ax) {
-      setDialog({ kind: 'remove', id: ax.id, name: ax.name, date: dateStr, isExtra: true })
-      return
-    }
-    setMsg(null)
-    await loadCandidates(dateStr, false, true)
+    setDialog({
+      kind: 'remove',
+      id: assignment.id,
+      name: assignment.name,
+      date: dateStr,
+      isExtra: assignment.shift_kind === 'extra',
+    })
   }
 
-  async function onCellClick(dateStr) {
+  // Klik op "+ Persoon toevoegen" of op een lege cel → kandidaten openen
+  async function onAddPersonClick(dateStr) {
     if (!openSet.has(dateStr)) return
     if (dateStr < ymd(today)) {
       setMsg({ kind: 'err', text: 'Dagen in het verleden kun je niet meer wijzigen.' })
       return
     }
-    const a = byDate[dateStr]
-    if (a) {
-      setDialog({ kind: 'remove', id: a.id, name: a.name, date: dateStr })
-      return
-    }
     setMsg(null)
-    setPicker({ date: dateStr, loading: true, candidates: [], includeAll: false })
-    await loadCandidates(dateStr, false, false)
+
+    // Kijk of de standard shift nog vrij is
+    const assignments = assignmentsByDate[dateStr] || []
+    const shifts = shiftsByDate[dateStr] || []
+    const occupiedShiftIds = new Set(assignments.map((a) => a.shift_id))
+    const freeStd = shifts.find((s) => s.kind === 'standard' && !occupiedShiftIds.has(s.id))
+    const freeExtra = shifts.find((s) => s.kind === 'extra' && !occupiedShiftIds.has(s.id))
+
+    // isExtra: als std vrij is → kies std-flow, anders extra-flow
+    const isExtra = !freeStd
+    setPicker({ date: dateStr, loading: true, candidates: [], includeAll: false, isExtra })
+    await loadCandidates(dateStr, false, isExtra)
   }
 
   async function loadCandidates(dateStr, includeAll, isExtra) {
@@ -360,11 +397,41 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
     }
   }
 
-  async function performAssign(c, date, isExtra = false) {
-    const shiftId = isExtra ? extraShiftIdByDate[date] : shiftIdByDate[date]
-    if (!shiftId) return
+  // Vind of maak een vrije shift (standard als voorkeur, anders extra) voor toewijzing
+  async function getOrCreateShift(date, preferExtra = false) {
+    const assignments = assignmentsByDate[date] || []
+    const shifts = shiftsByDate[date] || []
+    const occupiedShiftIds = new Set(assignments.map((a) => a.shift_id))
+
+    if (!preferExtra) {
+      const freeStd = shifts.find((s) => s.kind === 'standard' && !occupiedShiftIds.has(s.id))
+      if (freeStd) return { shiftId: freeStd.id, isExtra: false }
+    }
+
+    const freeExtra = shifts.find((s) => s.kind === 'extra' && !occupiedShiftIds.has(s.id))
+    if (freeExtra) return { shiftId: freeExtra.id, isExtra: true }
+
+    // Geen vrije shift: maak een nieuwe extra-shift aan met zelfde tijden als standard
+    const stdTimes = standardTimesByDate[date]
+    const { data: newShift, error } = await supabase
+      .from('shifts')
+      .insert({
+        shop_id: shopId,
+        shift_date: date,
+        kind: 'extra',
+        start_time: stdTimes?.start_time || '10:00:00',
+        end_time: stdTimes?.end_time || '18:00:00',
+      })
+      .select('id')
+      .single()
+    if (error) throw error
+    return { shiftId: newShift.id, isExtra: true }
+  }
+
+  async function performAssign(c, date, preferExtra = false) {
     setBusy(true)
     try {
+      const { shiftId, isExtra } = await getOrCreateShift(date, preferExtra)
       const { error } = await supabase.from('assignments').insert({
         shift_id: shiftId,
         employee_id: c.employee_id,
@@ -376,7 +443,7 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
       await loadPlanning()
       setMsg({ kind: 'good', text: `${c.first_name} ingepland op ${date}${isExtra ? ' (extra shift)' : ''}.` })
     } catch (e) {
-      setMsg({ kind: 'err', text: 'Inplannen mislukt.' })
+      setMsg({ kind: 'err', text: e?.message || 'Inplannen mislukt.' })
     } finally {
       setBusy(false)
     }
@@ -384,15 +451,13 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
 
   async function assignCandidate(c) {
     const date = picker?.date
-    const isExtra = !!picker?.isExtra
-    const targetId = isExtra ? extraShiftIdByDate[date] : shiftIdByDate[date]
-    if (!targetId) return
+    const preferExtra = !!picker?.isExtra
     setPicker(null)
-    if (c.over_max && !isExtra) {
-      setDialog({ kind: 'overmax', c, date, isExtra })
+    if (c.over_max && !preferExtra) {
+      setDialog({ kind: 'overmax', c, date, isExtra: preferExtra })
       return
     }
-    await performAssign(c, date, isExtra)
+    await performAssign(c, date, preferExtra)
   }
 
   async function doRemove() {
@@ -518,7 +583,8 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
   const todayStr = ymd(today)
 
   const openCount = openSet.size
-  const filled = Object.keys(byDate).length
+  // Een dag telt als "ingevuld" zodra er minstens één persoon op staat
+  const filled = [...openSet].filter((d) => (assignmentsByDate[d] || []).length > 0).length
   const empty = Math.max(openCount - filled, 0)
 
   const daysInMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
@@ -585,47 +651,94 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
               {cells.map((c, i) => {
                 if (c === null) return <div key={`b${i}`} className="pcell blank" />
                 const open = openSet.has(c.str)
-                const a = byDate[c.str]
-                const ax = byDateExtra[c.str]
-                const hasExtra = !!extraShiftIdByDate[c.str]
+                const assignments = assignmentsByDate[c.str] || []
                 const past = c.str < todayStr
-                let cls = 'pcell'
+                const hasEmpty = open && assignments.length === 0
+                let cls = 'pcell multi'
                 if (!open) cls += ' closed'
-                else if (!a) cls += ' empty'
-                else cls += a.kind === 'mandatory' ? ' ok' : ' paid'
+                else if (hasEmpty) cls += ' empty'
                 if (c.isToday) cls += ' today'
                 return (
                   <div
                     key={c.str}
                     className={cls}
-                    style={past ? { opacity: 0.5, cursor: 'default' } : undefined}
-                    onClick={() => onCellClick(c.str)}
+                    style={{
+                      ...(past ? { opacity: 0.55 } : {}),
+                      minHeight: 58 + Math.max(0, (assignments.length - 1) * 18),
+                      display: 'flex', flexDirection: 'column',
+                      padding: '2px 4px',
+                      cursor: open && !past ? 'pointer' : 'default',
+                      position: 'relative',
+                    }}
+                    onClick={(ev) => {
+                      if (ev.target.dataset?.stop === '1') return
+                      if (open && hasEmpty) onAddPersonClick(c.str)
+                    }}
                   >
-                    <span className="num">{c.d}</span>
-                    {open && <span className="nm">{a ? a.name : 'leeg'}</span>}
-                    {hasExtra && (
+                    <span className="num" style={{ fontSize: 11, color: 'var(--muted)', textAlign: 'right', lineHeight: 1 }}>
+                      {c.d}
+                    </span>
+
+                    {open && hasEmpty && (
+                      <span style={{ fontSize: 11, color: '#c33', textAlign: 'center', marginTop: 8 }}>leeg</span>
+                    )}
+
+                    {assignments.map((a, idx) => {
+                      const isMandatory = a.kind === 'mandatory'
+                      const bg = isMandatory ? 'var(--avail-bg, #e8f4e8)' : 'var(--paid-bg, #e3edfa)'
+                      const fg = isMandatory ? '#2f5a31' : '#1f4974'
+                      const marker =
+                        a.makeup_for_month ? '⏪' :
+                        a.origin_shop_id ? '↳' :
+                        null
+                      const title =
+                        a.makeup_for_month ? `Inhaaldag voor ${monthName(a.makeup_for_month)}` :
+                        a.origin_shop_id ? `Van ${shopsMap[a.origin_shop_id] || 'andere winkel'}` :
+                        a.status === 'manual' ? 'Handmatig vastgezet' :
+                        ''
+                      return (
+                        <span
+                          key={a.id}
+                          data-stop="1"
+                          title={title}
+                          onClick={(ev) => {
+                            ev.stopPropagation()
+                            onAssignmentClick(a, c.str)
+                          }}
+                          style={{
+                            display: 'flex', alignItems: 'center', gap: 3,
+                            background: bg, color: fg,
+                            fontSize: 11, lineHeight: 1.15,
+                            padding: '2px 5px', borderRadius: 4,
+                            marginTop: idx === 0 ? 2 : 2,
+                            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {marker && <span style={{ fontSize: 9 }}>{marker}</span>}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.name}</span>
+                        </span>
+                      )
+                    })}
+
+                    {open && !past && (
                       <span
-                        className="mark"
-                        title={ax ? `Extra shift: ${ax.name}` : 'Extra shift — klik om iemand toe te voegen'}
-                        style={{ position: 'absolute', top: 2, right: 18, fontSize: 11, background: '#cce5ff', color: '#003a75', padding: '0 4px', borderRadius: 4, cursor: 'pointer' }}
-                        onClick={(ev) => { ev.stopPropagation(); onExtraCellClick(c.str) }}
+                        data-stop="1"
+                        title="Persoon toevoegen"
+                        onClick={(ev) => {
+                          ev.stopPropagation()
+                          onAddPersonClick(c.str)
+                        }}
+                        style={{
+                          marginTop: 2, fontSize: 11,
+                          textAlign: 'center',
+                          color: 'var(--muted)', cursor: 'pointer',
+                          borderTop: '1px dashed var(--line, #ddd)',
+                          padding: '1px 0 0',
+                        }}
                       >
-                        {ax ? `+ ${ax.name}` : '+'}
+                        +
                       </span>
                     )}
-                    {a?.makeup_for_month ? (
-                      <span className="mark" title={`Inhaaldag voor ${monthName(a.makeup_for_month)}`}>
-                        ⏪
-                      </span>
-                    ) : a?.origin_shop_id ? (
-                      <span className="mark" title={`Verplichte dag van ${shopsMap[a.origin_shop_id] || 'andere winkel'}`}>
-                        ↳
-                      </span>
-                    ) : a?.status === 'manual' ? (
-                      <span className="mark" title="Handmatig vastgezet">
-                        ●
-                      </span>
-                    ) : null}
                   </div>
                 )
               })}
