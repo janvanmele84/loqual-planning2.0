@@ -691,11 +691,20 @@ export default function ShopmanagerPlanning({ employee, shopId, shopsMap }) {
                         a.makeup_for_month ? '⏪' :
                         a.origin_shop_id ? '↳' :
                         null
-                      const title =
+                      // Uren opzoeken via shift_id
+                      const shift = (shiftsByDate[c.str] || []).find((s) => s.id === a.shift_id)
+                      const hours = shift
+                        ? `${String(shift.start_time || '').slice(0, 5)}–${String(shift.end_time || '').slice(0, 5)}`
+                        : ''
+                      const extraInfo =
                         a.makeup_for_month ? `Inhaaldag voor ${monthName(a.makeup_for_month)}` :
                         a.origin_shop_id ? `Van ${shopsMap[a.origin_shop_id] || 'andere winkel'}` :
                         a.status === 'manual' ? 'Handmatig vastgezet' :
                         ''
+                      const title = [
+                        `${a.name}${hours ? ' · ' + hours : ''}`,
+                        extraInfo,
+                      ].filter(Boolean).join('\n')
                       return (
                         <span
                           key={a.id}
